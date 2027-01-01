@@ -1,13 +1,14 @@
 import json
 import logging
-from pathlib import Path
 
 from python.ingestion.checkpoint import load_checkpoint, save_checkpoint
+from python.ingestion.config import INSPECTIONS_PATH
 from python.ingestion.fetch_inspections import fetch_updated_inspections
 from python.ingestion.overlap_window import get_incremental_start
 from python.ingestion.upsert import upsert_records
+from python.ingestion.validation import parse_timestamp, validate_batch
 
-DATA_PATH = Path("data/raw/inspections.json")
+DATA_PATH = INSPECTIONS_PATH
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,12 +47,23 @@ def run_pipeline():
 
     # 3.Fetch incremental records
     incoming_records = fetch_updated_inspections(incremental_start)
-
     logger.info("Fetched %s records", len(incoming_records))
 
     if not incoming_records:
         logger.info("No new or updated records found")
         return
+
+    validation_errors = validate_batch(incoming_records)
+
+    if validation_errors:
+        for error in validation_errors:
+            logger.error(error)
+        
+        raise ValueError(
+            f"Pipeline stopped: {len(validation_errors)} validation errors found."
+        )
+
+    logger.info("All incoming records passed validation")
 
     # 4. upsert records
     merged_records, inserted, updated, skipped = upsert_records(
@@ -68,18 +80,13 @@ def run_pipeline():
 
 
     # 5. validate timestamps before persisting anything
-    valid_timestamps = [
-        record[":updated_at"]
-        for record in incoming_records
-        if record.get(":updated_at")
-    ]
-
-    if not valid_timestamps:
-        raise ValueError(
-            "Incoming records contain no valid update timestamps."
-        )
     
-    latest_timestamp = max(valid_timestamps)
+    latest_timestamp = max(
+        parse_timestamp(record[":updated_at"])
+        for record in incoming_records
+    )
+
+    latest_timestamp = latest_timestamp.isoformat().replace("+00:00", "Z")
 
     # 6. persist merged records
     save_data(merged_records)

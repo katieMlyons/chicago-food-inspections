@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock
 
 import pytest
 
@@ -8,7 +9,7 @@ from python.ingestion import pipeline
 def setup_pipeline(tmp_path, monkeypatch):
     # use a temp data file
     data_path = tmp_path / "inspections.json"
-    pipeline.DATA_PATH = data_path
+    monkeypatch.setattr(pipeline, "DATA_PATH", data_path)
 
     existing_records = [
         {
@@ -159,3 +160,161 @@ def test_pipeline_save_failure(tmp_path, monkeypatch):
         pipeline.run_pipeline()
 
     assert saved_checkpoints == []
+
+
+def test_pipeline_invalid_record(tmp_path, monkeypatch):
+    existing_records, data_path = setup_pipeline(
+        tmp_path, monkeypatch
+    )
+
+    saved_checkpoints = []
+
+    incoming_records = [
+        {
+            "dba_name": "Restaurant B",
+            ":updated_at": "2026-12-29T11:00:00Z"
+        }
+    ]
+
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_updated_inspections",
+        lambda start: incoming_records
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "save_checkpoint",
+        lambda timestamp: saved_checkpoints.append(timestamp)
+    )
+
+    upsert_mock = Mock(
+        side_effect = AssertionError("upsert should not be called")
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "upsert_records",
+        upsert_mock
+    )
+
+    with pytest.raises(ValueError):
+        pipeline.run_pipeline()
+    
+    with data_path.open("r", encoding="utf-8") as file:
+        saved_records = json.load(file)
+
+    assert saved_records == existing_records
+    assert saved_checkpoints == []
+    upsert_mock.assert_not_called()
+
+
+def test_pipeline_duplicate_ids(tmp_path, monkeypatch):
+    existing_records, data_path = setup_pipeline(
+        tmp_path, monkeypatch
+    )
+
+    saved_checkpoints = []
+
+    incoming_records = [
+        {
+            "inspection_id": "100",
+            "dba_name": "Restaurant A",
+            ":updated_at": "2026-12-29T10:00:00Z"
+        },
+        {
+            "inspection_id": "100",
+            "dba_name": "Restaurant A",
+            ":updated_at": "2026-12-28T10:00:00Z"
+        }
+    ]
+
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_updated_inspections",
+        lambda start: incoming_records
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "save_checkpoint",
+        lambda timestamp: saved_checkpoints.append(timestamp)
+    )
+
+    upsert_mock = Mock(
+        side_effect = AssertionError("upsert should not be called")
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "upsert_records",
+        upsert_mock
+    )
+
+    with pytest.raises(ValueError):
+        pipeline.run_pipeline()
+    
+    with data_path.open("r", encoding="utf-8") as file:
+        saved_records = json.load(file)
+
+    assert saved_records == existing_records
+    assert saved_checkpoints == []
+    upsert_mock.assert_not_called()
+
+
+def test_pipeline_checkpoint_failure_preserves_saved_data(tmp_path, monkeypatch):
+    existing_records, data_path = setup_pipeline(
+        tmp_path, monkeypatch
+    )
+
+    checkpoint_path = tmp_path / "checkpoint.json"
+    original_checkpoint = "2026-12-29T10:00:00Z"
+
+    with checkpoint_path.open("w", encoding="utf-8") as file:
+        json.dump({"last_updated": original_checkpoint}, file)
+
+    incoming_records = [
+        {
+            "inspection_id": "200",
+            "dba_name": "Restaurant B",
+            ":updated_at": "2026-12-29T11:00:00Z"
+        }
+    ]
+
+    expected_records = existing_records + incoming_records
+
+    monkeypatch.setattr(
+        pipeline,
+        "load_checkpoint",
+        lambda: original_checkpoint
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_updated_inspections",
+        lambda start: incoming_records
+    )
+
+    def fail_checkpoint_save(timestamp):
+        raise OSError("Checkpoint write failed")
+
+    monkeypatch.setattr(
+        pipeline,
+        "save_checkpoint",
+        fail_checkpoint_save
+    )
+
+    with pytest.raises(OSError, match="Checkpoint write failed"):
+        pipeline.run_pipeline()
+
+    with data_path.open("r", encoding="utf-8") as file:
+        saved_records = json.load(file)
+
+    assert saved_records == expected_records
+    
+    with checkpoint_path.open("r", encoding="utf-8") as file:
+        saved_checkpoint = json.load(file)
+
+    assert saved_checkpoint["last_updated"] == original_checkpoint
+
+
